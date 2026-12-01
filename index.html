@@ -41,6 +41,7 @@
       radial-gradient(900px 500px at 110% 10%, #CFE0FF 0%, transparent 55%),
       var(--bg);
     min-height:100vh;
+    min-height:var(--app-h, 100vh);
     font-family:var(--font);
     color:var(--ink);
     display:flex;
@@ -338,6 +339,7 @@
   .settle-row .arrow{ color:var(--primary); font-weight:700; }
   .settle-row .amt{ margin-left:auto; font-family:var(--font); font-weight:800; color:var(--primary-darker); }
 
+  .app-version{ text-align:center; margin:22px 0 0; font-size:11px; font-weight:600; letter-spacing:0.3px; color:var(--ink-muted); }
   footer.stub{
     text-align:center; padding:18px 0 22px;
     font-family:var(--font); font-size:11px; font-weight:600; letter-spacing:0.3px; color:var(--ink-muted);
@@ -370,6 +372,8 @@
 
 
 <script>
+// Versionsnummer: bei jeder Auslieferung erhöhen, zusammen mit CACHE in sw.js ('splittit-v' + APP_VERSION)
+const APP_VERSION = 3;
 const STORAGE_KEY = 'splittr-data';
 let state = { people: [], groups: [], currentUserId: null };
 let currentGroupId = null;
@@ -1013,6 +1017,7 @@ function renderStartScreen(){
     <div class="section-title">Deine Gruppen</div>
     ${groupsHtml}
     <button class="menu-btn archive" id="openArchiveBtn"><span>Archivierte Gruppen</span><span class="chev">›</span></button>
+    <p class="app-version">Version ${APP_VERSION}</p>
     <button class="add-btn" id="addGroupBtn" title="Neue Gruppe" aria-label="Neue Gruppe">+</button>
   `;
 
@@ -1708,7 +1713,7 @@ async function deliverFile(bytes, filename, mime){
   const file = (typeof File === 'function') ? new File([blob], filename, { type: mime }) : null;
   const touch = window.matchMedia && window.matchMedia('(pointer: coarse)').matches;
   if(touch && file && navigator.canShare && navigator.canShare({ files:[file] })){
-    try{ await navigator.share({ files:[file], title: filename }); return true; }
+    try{ await navigator.share({ files:[file] }); return true; }
     catch(err){ if(err && err.name === 'AbortError') return false; }
   }
   const url = URL.createObjectURL(blob);
@@ -1727,11 +1732,16 @@ async function exportGroupPdf(g){
   await deliverFile(bytes, `Splittit_${safe}_${nowParts().date}.pdf`, 'application/pdf');
 }
 
+function updateAppHeight(){
+  document.documentElement.style.setProperty('--app-h', window.innerHeight + 'px');
+}
 function updateHeaderOffset(){
+  updateAppHeight();
   const h = document.querySelector('header.masthead');
   if(h) document.documentElement.style.setProperty('--head-h', h.offsetHeight + 'px');
 }
 window.addEventListener('resize', updateHeaderOffset);
+window.addEventListener('orientationchange', () => setTimeout(updateHeaderOffset, 250));
 if(window.ResizeObserver) new ResizeObserver(updateHeaderOffset).observe(document.querySelector('header.masthead'));
 updateHeaderOffset();
 

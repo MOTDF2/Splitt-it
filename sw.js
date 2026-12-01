@@ -1,4 +1,4 @@
-const CACHE = 'splittit-v2';
+const CACHE = 'splittit-v3';   // = APP_VERSION in index.html
 const ASSETS = ['./', './index.html', './manifest.webmanifest', './icon-192.png', './icon-512.png', './apple-touch-icon.png'];
 
 self.addEventListener('install', (e) => {
@@ -28,9 +28,12 @@ self.addEventListener('fetch', (e) => {
     return;
   }
 
-  // HTML, Manifest u. a.: Netzwerk zuerst (damit Updates ankommen), offline aus dem Cache
+  // index.html (und die Startadresse ./): nie aus dem HTTP-Cache, Netzwerk zuerst, offline aus dem Cache.
+  // Alles andere (Manifest u. a.): Netzwerk zuerst mit Nachfrage, offline aus dem Cache.
+  const path = new URL(req.url).pathname;
+  const isIndex = req.mode === 'navigate' || path.endsWith('/') || path.endsWith('/index.html');
   e.respondWith(
-    fetch(req, { cache: 'no-cache' }).then(res => {
+    fetch(req, { cache: isIndex ? 'no-store' : 'no-cache' }).then(res => {
       if(res.ok){ const copy = res.clone(); caches.open(CACHE).then(c => c.put(req, copy)).catch(() => {}); }
       return res;
     }).catch(() => caches.match(req).then(r => r || caches.match('./index.html')))
