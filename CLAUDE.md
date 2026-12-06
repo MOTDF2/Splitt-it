@@ -18,7 +18,7 @@
 ## Dateien
 | Datei | Zweck |
 |---|---|
-| `index.html` | Die ganze App (HTML, CSS, JS in einer Datei, ca. 1750 Zeilen) |
+| `index.html` | Die ganze App (HTML, CSS, JS in einer Datei, ca. 2100 Zeilen) |
 | `sw.js` | Service Worker (Cache-Name `splittit-v<APP_VERSION>`) |
 | `manifest.webmanifest` | PWA-Manifest (standalone, theme `#2856E8`) |
 | `icon-192.png`, `icon-512.png`, `apple-touch-icon.png` | Icons (blauer Verlauf, «s’i») |
@@ -43,13 +43,16 @@ Der alte localStorage-Schlüssel `splittr-data` bleibt absichtlich. Er dient der
 state = { people: [Person], groups: [Gruppe], currentUserId: Person.id | null }
 Person  = { id, name }                       // Name eindeutig (ohne Gross-/Kleinschreibung), max. 24 Zeichen
 Gruppe  = { id, name, memberIds: [Person.id], expenses: [Ausgabe], archived?: true }  // Name max. 30 Zeichen
-Ausgabe = { id, desc, amount, paidBy: Person.id, date, time, mode, participants: [{ id: Person.id, value? }] }
+Ausgabe = { id, desc, amount, paidBy: Person.id, date, time, mode, participants: [{ id: Person.id, value? }],
+            payers?: [{ id: Person.id, amount }], settlement?: true }
 meta    = { lastBackup: Zeitstempel in ms | null }
 ```
 - `id`: `uid()` (8 Zeichen, zufällig).
 - `amount`: CHF, auf 2 Stellen gerundet. Bei `mode: 'amount'` ist `value` ebenfalls CHF.
 - `date`: `YYYY-MM-DD`, `time`: `HH:MM`. Ältere Ausgaben können beides leer haben.
 - `mode`: `equal` | `percent` (value in %) | `amount` (value in CHF) | `weight` (value = Anteile). Bei `equal` wird `value` nicht benutzt.
+- `payers` (ab Version 4, optional): nur bei mindestens 2 Zahlern. Summe der `amount` = `amount` der Ausgabe, auf den Rappen genau. `paidBy` ist dann die Person mit dem grössten Betrag (Hauptzahler, damit ältere Versionen nicht abstürzen). Ohne `payers` hat `paidBy` den ganzen Betrag bezahlt. Im Code immer über `expensePayers(e)` lesen.
+- `settlement: true` (ab Version 4, optional): Rückzahlung, d. h. eine als bezahlt erfasste Ausgleichszahlung. `paidBy` = zahlende Person, `participants = [{ id: Empfänger, value: amount }]`, `mode: 'amount'`, `desc: 'Rückzahlung'`. Zählt für die Salden, aber nicht für Total, Statistik, «Deine Kosten», Anzahl Ausgaben und die Ausgabentabelle im PDF (`realExpenses(g)`).
 - `currentUserId`: «Das bin ich», nur über die Mitgliederverwaltung setzbar.
 - Backup-Datei: `{ app: 'splittit', version: 1, exportedAt: ISO-Zeit, state }`. Import prüft `app`, `state.people` und `state.groups` und überschreibt nach Rückfrage. Das `version` im Backup ist das Dateiformat und hat nichts mit `APP_VERSION` zu tun.
 - Abwärtskompatibilität: `migrateState()` wandelt das alte Format (`g.members` pro Gruppe) in zentrale Personen um. Neue Felder immer optional lesen. Backup-`version` nur bei inkompatiblen Änderungen erhöhen und alte Versionen weiter importieren.
@@ -57,15 +60,16 @@ meta    = { lastBackup: Zeitstempel in ms | null }
 ## Fachregeln (im Code umgesetzt, nicht versehentlich ändern)
 **Berechnung**
 - Anteile: `equal` = Betrag / Teilnehmerzahl; `percent` = Betrag × % / 100; `amount` = eingegebener Betrag; `weight` = Betrag × Anteil / Summe der Anteile.
-- Anteile werden nicht gerundet. Der Saldo pro Person wird auf 2 Stellen gerundet.
-- Saldo = was die Person bezahlt hat minus ihre Anteile. Positiv: bekommt, negativ: schuldet. Nur Gruppenmitglieder zählen.
-- Ausgleich: Greedy-Verfahren. Gläubiger und Schuldner je nach Betrag absteigend, Beträge unter 0.01 werden ignoriert. Danach Sortierung der Zahlungen alphabetisch nach Name «von», dann nach Name «an» (`localeCompare` de, Basisbuchstaben, «Ärger» also bei A).
+- Anteile werden nicht gerundet. Der Saldo pro Person wird auf Rappen gerundet, und zwar so, dass die Summe aller Salden exakt aufgeht (Methode der grössten Reste, `roundBalances()`; bei gleichem Rest alphabetisch nach Name). Beispiel: 93.55 gleich auf 3 Personen → +62.37 / −31.18 / −31.19 (ab Version 4; vorher −31.18 / −31.18 mit 1 Rappen Differenz).
+- Saldo = was die Person bezahlt hat (bei mehreren Zahlern ihr Teilbetrag) minus ihre Anteile. Positiv: bekommt, negativ: schuldet. Nur Gruppenmitglieder zählen. Rückzahlungen sind normale Buchungen «A zahlt B».
+- Ausgleich: Greedy-Verfahren in ganzen Rappen. Gläubiger und Schuldner je nach Betrag absteigend, Beträge unter 0.01 werden ignoriert. Danach Sortierung der Zahlungen alphabetisch nach Name «von», dann nach Name «an» (`localeCompare` de, Basisbuchstaben, «Ärger» also bei A).
 
 **Validierung im Ausgabeformular**
 - Mindestens ein Teilnehmer. Betrag grösser als 0.
 - Prozent: Summe 100 mit Toleranz unter 0.5 %.
 - Betrag: Summe gleich Gesamtbetrag mit Toleranz unter 0.02 CHF.
 - Anteile: Summe grösser als 0.
+- Mehrere Zahler: mindestens ein Betrag grösser als 0, Summe der bezahlten Beträge gleich Gesamtbetrag auf den Rappen genau. Meldung direkt unter «Bezahlt von».
 - Fehlermeldung (inkl. Fehlbetrag) steht direkt unter dem Titel «Teilnehmer», nur bei Fehler. In den Modi mit Eingabe bleibt der Platz reserviert. Bei «Gleich» gibt es keine «Je CHF … pro Person»-Zeile.
 - Teilnehmerzeile: Name | Eingabefeld (%/CHF/Anteile) | berechneter Betrag rechts. Alle Zeilen gleich hoch (54 px).
 
@@ -80,24 +84,34 @@ meta    = { lastBackup: Zeitstempel in ms | null }
 **Verhalten der Oberfläche**
 - Startbildschirm: Button «Mitgliederverwaltung» (blau) oben ohne Titel und ohne Anzahl, dann nur Gruppennamen, darunter «Archivierte Gruppen» (violett), ganz unten «Version N». ⋯ auf dem Startbildschirm = Datensicherung.
 - In der Gruppe: ⋯ = Gruppe umbenennen, archivieren/wiederherstellen, löschen. Löschen, Archivieren und Umbenennen gibt es nur dort, nicht auf dem Startbildschirm.
+- «Bezahlt von»: eine Person (Auswahlliste) oder über «+ Mehrere Personen haben bezahlt» ein Betrag pro Person (Zeilen wie bei den Teilnehmern). Beim Umschalten wird der bisherige Zahler mit dem ganzen Betrag vorbelegt; zurück zu einer Person übernimmt die Person mit dem grössten Betrag.
+- Tab Ausgaben: Suchfeld (Beschreibung, zahlende Person, Betrag; ohne Akzente und Gross-/Kleinschreibung). Bei aktiver Suche «x von y Einträgen» und «Total Treffer». Rückzahlungen erscheinen in der Liste grau mit grünem Betrag («Rückzahlung A → B»); Antippen zeigt sie mit Löschen-Knopf, nicht das Ausgabeformular.
+- Tab Ausgleich: ✓ neben einer Ausgleichszahlung erfasst sie nach Rückfrage als Rückzahlung (Datum/Zeit jetzt, voller Betrag). «Ausgleich als Text teilen»: Teilen-Menü auf Touchgeräten (`navigator.share({ text })`), sonst Fenster mit Text und «Kopieren». Darunter Export: PDF und CSV (Excel).
 - Ausgabe antippen öffnet die Bearbeitung. Löschen nur dort (Papierkorb-Icon, mit Rückfrage). Speichern, Abbrechen und Löschen sind gleich breite Icon-Buttons ohne Text. Bei neuer Ausgabe: Datum und Zeit vorbelegt, Cursor in der Beschreibung.
 - Karten «Du schuldest/bekommst» und «Deine Kosten» erscheinen nur, wenn «Das bin ich» gesetzt ist und die Person in der Gruppe ist.
 - Mitgliederverwaltung: hinter dem Namen grau die Anzahl Gruppen (archivierte zählen mit).
 - «Mitglied hinzufügen»: neues Namensfeld oder bestehende Person aus der Liste antippen, kein Dropdown.
 - Ausgaben sind kompakt in der Höhe. Lange Beschreibungen werden mit «…» gekürzt, der Betrag bleibt sichtbar.
-- Entfernen oder Löschen einer Person löscht auch alle von ihr bezahlten Ausgaben der betroffenen Gruppen (Rückfrage vorhanden).
+- Entfernen oder Löschen einer Person löscht auch alle Ausgaben der betroffenen Gruppen, bei denen sie (Mit-)Zahler ist, inkl. Rückzahlungen (Rückfrage nur beim Löschen in der Mitgliederverwaltung, siehe offene Punkte).
+- Dunkelmodus folgt automatisch der Systemeinstellung (`prefers-color-scheme`), kein Schalter. Farben nur über die Variablen in `:root`; Textfarben auf hellen Flächen über `--accent-text`/`--accent-strong`, nicht über `--primary-dark(er)` (das sind Flächenfarben).
 - Kein automatischer Sicherungshinweis. Das ist ein bewusster Entscheid (auf Wunsch entfernt, nicht wieder einbauen). Export und Import bleiben über ⋯ erhalten.
 
 **PDF**
 - Eigener PDF-Generator ohne Bibliothek (A4, Helvetica, WinAnsi), funktioniert offline. Kein `window.print()`.
-- Inhalt: Ausgaben (Datum/Zeit, Beschreibung, Betrag, Bezahlt von, Aufteilung), Salden, Ausgleichszahlungen.
+- Inhalt: Ausgaben (Datum/Zeit, Beschreibung, Betrag, Bezahlt von – bei mehreren Zahlern mit Beträgen –, Aufteilung), falls vorhanden «Erfasste Rückzahlungen», Salden, Ausgleichszahlungen. Total ohne Rückzahlungen.
 - Zeichen ausserhalb Latin-1 werden zu «?».
 - Auslieferung über `deliverFile()`: Teilen-Menü auf Touchgeräten (`navigator.share({ files })`), sonst Download.
+
+**CSV**
+- Semikolon, UTF-8 mit BOM, Dezimalpunkt (passt zu Excel mit Schweizer Einstellungen), Zeilenende CRLF.
+- Spalten: Datum, Zeit, Typ (Ausgabe/Rückzahlung), Beschreibung, Betrag CHF, Bezahlt von (bei mehreren mit Beträgen), Aufteilung, danach «Anteil <Name>» pro Mitglied (auf 2 Stellen; Summe kann um Rappen abweichen). Reihenfolge wie die Liste.
+- Zellen, die mit = + - @ beginnen, bekommen ein ' davor (keine Formeln). Dateiname `Splittit_<Gruppe>_<Datum>.csv`, Auslieferung über `deliverFile()`.
 
 ## Technische Grundregeln
 - Keine externen Abhängigkeiten, kein CDN, keine Google Fonts. Schrift: Systemschrift-Stack (`--font`). Bibliotheken lokal im Repository.
 - Keine Schlüssel oder Passwörter im öffentlichen Repository.
-- Teilen auf iOS: `navigator.share({ files })` ohne `title` und `text`.
+- Teilen auf iOS: Dateien mit `navigator.share({ files })` ohne `title` und `text`. Reiner Text (Ausgleich) mit `navigator.share({ text })`, ohne Dateien.
+- Global gilt `[hidden]{display:none !important;}`.
 - Service Worker (`sw.js`): network-first, offline aus dem Cache. `index.html` und die Startadresse `./` mit `cache: 'no-store'`, alles andere mit `cache: 'no-cache'`. Icons (png) cache-first. `skipWaiting()` und `clients.claim()` bleiben. Alte Caches werden beim Aktivieren gelöscht.
 
 ## iOS-Erkenntnisse
@@ -110,7 +124,9 @@ meta    = { lastBackup: Zeitstempel in ms | null }
 - Updates kommen oft erst nach komplettem Schliessen und erneutem Öffnen der App an. Prüfen kann man es an «Version N» auf dem Startbildschirm.
 
 ## Bekannte offene Punkte
-- Rappen-Differenz: Pro Person gerundete Salden gehen nicht immer exakt auf 0 auf (Beispiel: Saldo 62.37, Ausgleichszahlung 62.36).
+- Rappen-Differenz: Seit Version 4 durch Rundung mit grössten Resten behoben. Rest-Fall: Prozent- und Betrags-Aufteilungen innerhalb der Toleranz (unter 0.5 % bzw. 0.02 CHF) verteilen nicht exakt den ganzen Betrag; dann bleibt ein kleiner Rest beim Zahler stehen. Option: Anteile in diesen Modi auf den Gesamtbetrag normieren (würde eine Fachregel ändern, nur auf Wunsch).
+- Mitglied in der Gruppe entfernen (× am Namen) löscht ohne Rückfrage auch die Ausgaben, bei denen die Person Zahler ist. Eine Rückfrage fehlt dort.
+- Ungeprüft auf dem iPhone (Version 4): Dunkelmodus inkl. Statusleiste, Teilen-Menü mit Text, CSV-Teilen, Suchfeld (`type="search"`).
 - iOS-Verhalten ist nie auf einem echten iPhone geprüft worden: Teilen-Menü für PDF und JSON, Layout in der Homescreen-App, `--app-h` statt `100vh`, Zoom nach Fensterwechsel. Die Ursache des früheren «Hineinzoomens» ist nur vermutet (überlaufende lange Beschreibung).
 - Keine automatische Datensicherung. Gregi sichert selbst über ⋯.
 - Import überschreibt alle aktuellen Daten.

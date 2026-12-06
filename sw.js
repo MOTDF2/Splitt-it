@@ -1,4 +1,4 @@
-const CACHE = 'splittit-v3';   // = APP_VERSION in index.html
+const CACHE = 'splittit-v4';   // = APP_VERSION in index.html
 const ASSETS = ['./', './index.html', './manifest.webmanifest', './icon-192.png', './icon-512.png', './apple-touch-icon.png'];
 
 self.addEventListener('install', (e) => {
