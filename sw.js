@@ -1,13 +1,14 @@
-const CACHE = 'splittit-v4';   // = APP_VERSION in index.html
+const CACHE = 'splittit-v5';   // = APP_VERSION in index.html
 const ASSETS = ['./', './index.html', './manifest.webmanifest', './icon-192.png', './icon-512.png', './apple-touch-icon.png'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS)).then(() => self.skipWaiting()));
 });
 
+// Nur eigene alte Caches löschen: andere Apps unter motdf2.github.io teilen sich denselben Cache-Speicher.
 self.addEventListener('activate', (e) => {
   e.waitUntil(
-    caches.keys().then(keys => Promise.all(keys.filter(k => k !== CACHE).map(k => caches.delete(k))))
+    caches.keys().then(keys => Promise.all(keys.filter(k => k.startsWith('splittit-') && k !== CACHE).map(k => caches.delete(k))))
       .then(() => self.clients.claim())
   );
 });

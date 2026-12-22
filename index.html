@@ -442,7 +442,7 @@
 
 <script>
 // Versionsnummer: bei jeder Auslieferung erhöhen, zusammen mit CACHE in sw.js ('splittit-v' + APP_VERSION)
-const APP_VERSION = 4;
+const APP_VERSION = 5;
 const STORAGE_KEY = 'splittr-data';
 let state = { people: [], groups: [], currentUserId: null };
 let currentGroupId = null;
@@ -454,13 +454,30 @@ let formPayMulti = false;   // Ausgabeformular: mehrere Personen haben bezahlt
 let expenseFilter = '';     // Suchtext im Tab Ausgaben
 let editingExpenseId = null;
 let formDraft = null;
+let formStart = '';          // Ausgabeformular beim Öffnen (erkennt ungespeicherte Eingaben)
 let modalOnClose = null;
+let modalGuard = null;       // liefert false, wenn Tippen neben das Fenster nicht schliessen soll
 let meta = { lastBackup: null };
 
 function uid(){ return Math.random().toString(36).slice(2,10); }
+/* Komma oder Punkt als Dezimaltrenner; Tausendertrennzeichen (1'234.50, 1,234.50, 1.234,50) werden erkannt */
 function parseNum(v){
-  const n = parseFloat(String(v).trim().replace(',', '.'));
+  let s = String(v).replace(/[\s'’]/g, '');
+  const seps = s.match(/[.,]/g) || [];
+  if(seps.includes('.') && seps.includes(',')){
+    const last = Math.max(s.lastIndexOf('.'), s.lastIndexOf(','));
+    s = s.slice(0, last).replace(/[.,]/g, '') + '.' + s.slice(last + 1);
+  } else if(seps.length > 1) s = s.replace(/[.,]/g, '');
+  else s = s.replace(',', '.');
+  const n = parseFloat(s);
   return isNaN(n) ? 0 : n;
+}
+/* CHF-Eingabe nicht eindeutig, z. B. 1,234 (1234.00 oder 1.23?) */
+function isUnclearAmount(v){
+  const s = String(v).replace(/[\s'’]/g, '');
+  return !(/^\d*([.,]\d{0,2})?$/.test(s)
+    || /^\d{1,3}(,\d{3})+\.\d{0,2}$/.test(s) || /^\d{1,3}(\.\d{3})+,\d{0,2}$/.test(s)
+    || /^\d{1,3}(,\d{3}){2,}$/.test(s) || /^\d{1,3}(\.\d{3}){2,}$/.test(s));
 }
 function fmt2(n){ return (Math.round(n * 100) / 100).toFixed(2); }
 
@@ -490,6 +507,7 @@ const ICON_TRASH = '<svg viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M8 6V4h
 function openModal(title, bodyHtml, onClose){
   const root = document.getElementById('modalRoot');
   modalOnClose = onClose || null;
+  modalGuard = null;
   root.innerHTML = `
     <div class="modal-overlay" id="modalOverlay">
       <div class="modal" role="dialog" aria-modal="true">
@@ -498,17 +516,19 @@ function openModal(title, bodyHtml, onClose){
       </div>
     </div>`;
   document.getElementById('modalOverlay').addEventListener('mousedown', (e) => {
-    if(e.target.id === 'modalOverlay') closeModal();
+    if(e.target.id === 'modalOverlay') dismissModal();
   });
 }
 function closeModal(){
   if(document.activeElement && document.activeElement.blur) document.activeElement.blur();
   document.getElementById('modalRoot').innerHTML = '';
-  const cb = modalOnClose; modalOnClose = null;
+  const cb = modalOnClose; modalOnClose = null; modalGuard = null;
   if(cb) cb();
 }
+/* Schliessen durch Tippen neben das Fenster oder Escape */
+function dismissModal(){ if(!modalGuard || modalGuard()) closeModal(); }
 document.addEventListener('keydown', (e) => {
-  if(e.key === 'Escape' && document.getElementById('modalOverlay')) closeModal();
+  if(e.key === 'Escape' && document.getElementById('modalOverlay')) dismissModal();
 });
 
 function openAddGroupModal(){
@@ -665,7 +685,20 @@ function migrateState(){
       delete g.members;
     }
     if(!Array.isArray(g.memberIds)) g.memberIds = [];
+    if(!Array.isArray(g.expenses)) g.expenses = [];
   });
+}
+
+/* Prüft den Inhalt einer Sicherung (aktuelles und altes Format mit g.members), bevor er übernommen wird */
+function isValidState(s){
+  const named = x => !!x && typeof x.id === 'string' && typeof x.name === 'string';
+  const validExpense = e => !!e && Number.isFinite(e.amount)
+    && Array.isArray(e.participants) && e.participants.every(p => p && typeof p.id === 'string')
+    && (e.payers == null || (Array.isArray(e.payers) && e.payers.every(p => p && typeof p.id === 'string' && Number.isFinite(p.amount))));
+  return !!s && Array.isArray(s.people) && s.people.every(named)
+    && Array.isArray(s.groups) && s.groups.every(g => named(g)
+      && (Array.isArray(g.memberIds) || (Array.isArray(g.members) && g.members.every(named)))
+      && Array.isArray(g.expenses) && g.expenses.every(validExpense));
 }
 
 /* ---------- Speicher: IndexedDB hinter einer dünnen Storage-Schicht ---------- */
@@ -674,6 +707,7 @@ const DB_STORE = 'kv';
 const Storage = {
   backend: 'idb',   // 'idb' (Normalfall) | 'local' (Notfall, falls IndexedDB nicht startet) | 'none'
   _db: null,
+  _queue: Promise.resolve(),   // Schreibvorgänge nacheinander, damit nie ein älterer Stand einen neueren überschreibt
   _open(){
     if(this._db) return Promise.resolve(this._db);
     return new Promise((resolve, reject) => {
@@ -682,6 +716,7 @@ const Storage = {
       req.onupgradeneeded = () => { req.result.createObjectStore(DB_STORE); };
       req.onsuccess = () => {
         this._db = req.result;
+        this._db.onclose = () => { this._db = null; };
         this._db.onversionchange = () => { this._db.close(); this._db = null; };
         resolve(this._db);
       };
@@ -689,16 +724,24 @@ const Storage = {
       req.onblocked = () => reject(new Error('IndexedDB blockiert'));
     });
   },
+  /* Führt fn mit der Datenbank aus. Bei einem Fehler (z. B. von iOS getrennte Verbindung) einmal neu verbinden. */
+  async _withDb(fn){
+    try{ return await fn(await this._open()); }
+    catch(e){
+      console.warn('IndexedDB: neuer Versuch mit neuer Verbindung', e);
+      if(this._db){ try{ this._db.close(); }catch(e2){} this._db = null; }
+      return fn(await this._open());
+    }
+  },
   _lsKey(key){ return key === 'state' ? STORAGE_KEY : 'splittit-' + key; },
   async get(key){
     if(this.backend === 'idb'){
       try{
-        const db = await this._open();
-        const raw = await new Promise((resolve, reject) => {
+        const raw = await this._withDb(db => new Promise((resolve, reject) => {
           const q = db.transaction(DB_STORE, 'readonly').objectStore(DB_STORE).get(key);
           q.onsuccess = () => resolve(q.result);
           q.onerror = () => reject(q.error);
-        });
+        }));
         return raw === undefined ? null : JSON.parse(raw);
       }catch(e){
         console.error('IndexedDB nicht nutzbar, wechsle auf Notfallspeicher', e);
@@ -716,15 +759,16 @@ const Storage = {
   async set(key, value){
     const raw = JSON.stringify(value);   // Momentaufnahme zum Zeitpunkt des Aufrufs
     if(this.backend === 'idb'){
-      const db = await this._open();
-      await new Promise((resolve, reject) => {
+      const write = () => this._withDb(db => new Promise((resolve, reject) => {
         const tx = db.transaction(DB_STORE, 'readwrite');
         tx.objectStore(DB_STORE).put(raw, key);
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(tx.error);
         tx.onabort = () => reject(tx.error);
-      });
-      return;
+      }));
+      const job = this._queue.then(write);
+      this._queue = job.catch(() => {});
+      return job;
     }
     if(this.backend === 'local'){
       window.localStorage.setItem(this._lsKey(key), raw);
@@ -761,9 +805,14 @@ async function loadState(){
   render();
 }
 
+let saveFailed = false;
 async function saveState(){
-  try{ await Storage.set('state', state); }
+  try{
+    await Storage.set('state', state);
+    if(saveFailed){ saveFailed = false; setStorageStatus(''); }
+  }
   catch(e){
+    saveFailed = true;
     console.error('Speichern fehlgeschlagen', e);
     setStorageStatus('⚠ Speichern fehlgeschlagen — bitte sofort eine Sicherung exportieren (⋯ auf dem Startbildschirm).', true);
   }
@@ -809,10 +858,10 @@ function openBackupModal(){
     let data;
     try{
       data = JSON.parse(await f.text());
-      if(!data || data.app !== 'splittit' || !data.state || !Array.isArray(data.state.people) || !Array.isArray(data.state.groups)) throw new Error('Format');
+      if(!data || data.app !== 'splittit' || !isValidState(data.state)) throw new Error('Format');
     }catch(e){
       fileInput.value = '';
-      showModalError('Diese Datei ist keine gültige Splitt’it-Sicherung.');
+      showModalError('Diese Datei ist keine gültige oder eine unvollständige Splitt’it-Sicherung. Es wurde nichts geändert.');
       return;
     }
     const when = data.exportedAt ? fmtStamp(Date.parse(data.exportedAt)) : 'unbekanntem Datum';
@@ -843,16 +892,22 @@ function addPersonGlobal(name){
   return person;
 }
 
+/* Anzahl Einträge (Ausgaben, Rückzahlungen) einer Gruppe, in denen die Person Zahler oder Teilnehmer ist */
+function countPersonEntries(g, id){
+  return g.expenses.filter(e => expensePayers(e).some(p => p.id === id) || e.participants.some(p => p.id === id)).length;
+}
+
 function deletePersonGlobally(id){
   const person = state.people.find(p => p.id === id);
   if(!person) return false;
-  if(!confirm(`"${person.name}" komplett löschen? Wird aus allen Gruppen und Ausgaben entfernt.`)) return false;
+  const used = state.groups.filter(g => countPersonEntries(g, id) > 0);
+  if(used.length){
+    alert(`«${person.name}» kann nicht gelöscht werden, weil sonst die Salden nicht mehr stimmen.\n\nKommt noch in Ausgaben oder Rückzahlungen vor: ${used.map(g => g.name + (g.archived ? ' (archiviert)' : '')).join(', ')}.`);
+    return false;
+  }
+  if(!confirm(`«${person.name}» komplett löschen? Wird auch aus allen Gruppen entfernt.`)) return false;
   state.people = state.people.filter(p => p.id !== id);
-  state.groups.forEach(g => {
-    g.memberIds = g.memberIds.filter(mid => mid !== id);
-    g.expenses = g.expenses.filter(e => !isPayer(e, id));
-    g.expenses.forEach(e => { e.participants = e.participants.filter(p => p.id !== id); });
-  });
+  state.groups.forEach(g => { g.memberIds = g.memberIds.filter(mid => mid !== id); });
   if(state.currentUserId === id) state.currentUserId = null;
   saveState(); render();
   return true;
@@ -967,9 +1022,12 @@ function addExistingPersonToGroup(personId){
 function removeMemberFromGroup(id){
   const g = getGroup();
   if(!g) return;
+  const n = countPersonEntries(g, id);
+  if(n){
+    alert(`«${personName(id)}» kann nicht entfernt werden, weil sonst die Salden nicht mehr stimmen.\n\nKommt in dieser Gruppe noch in ${plural(n, 'Eintrag', 'Einträgen')} vor (als Zahler oder Teilnehmer). Diese zuerst anpassen oder löschen.`);
+    return;
+  }
   g.memberIds = g.memberIds.filter(mid => mid !== id);
-  g.expenses = g.expenses.filter(e => !isPayer(e, id));
-  g.expenses.forEach(e => { e.participants = e.participants.filter(p => p.id !== id); });
   saveState(); render();
 }
 
@@ -980,29 +1038,30 @@ function removeExpense(id){
   saveState(); render();
 }
 
-function computeShares(expense){
-  const amount = expense.amount;
-  const parts = expense.participants;
+/* Anteile pro Person. Prozent und Betrag werden auf den Gesamtbetrag umgerechnet, damit kein Rest übrig bleibt
+   (z. B. 3 x 33.3 %). raw = true: genau wie eingegeben (Anzeige im Formular, solange die Summe nicht stimmt). */
+function computeShares(expense, raw){
+  const { amount, mode, participants } = expense;
   const shares = {};
-  if(expense.mode === 'equal'){
-    const each = amount / parts.length;
-    parts.forEach(p => shares[p.id] = each);
-  } else if(expense.mode === 'percent'){
-    parts.forEach(p => shares[p.id] = amount * (p.value / 100));
-  } else if(expense.mode === 'amount'){
-    parts.forEach(p => shares[p.id] = p.value);
-  } else if(expense.mode === 'weight'){
-    const totalW = parts.reduce((s,p) => s + p.value, 0) || 1;
-    parts.forEach(p => shares[p.id] = amount * (p.value / totalW));
-  }
+  const val = p => mode === 'equal' ? 1 : (Number(p.value) || 0);
+  const sum = participants.reduce((s, p) => s + val(p), 0);
+  let base = sum;
+  if(raw && mode === 'percent') base = 100;
+  if(raw && mode === 'amount') base = amount;
+  participants.forEach(p => { shares[p.id] = base ? amount * val(p) / base : 0; });
   return shares;
+}
+/* Eingegebene Summe innerhalb der Toleranz? */
+function isSplitComplete(mode, sum, amount){
+  if(mode === 'percent') return Math.abs(Math.round((100 - sum) * 100) / 100) < 0.5;
+  if(mode === 'amount') return Math.abs(Math.round((amount - sum) * 100) / 100) < 0.02;
+  return true;
 }
 
 /* Zahler einer Ausgabe: mehrere (payers, optional) oder eine Person (paidBy) */
 function expensePayers(e){
   return (Array.isArray(e.payers) && e.payers.length) ? e.payers : [{ id: e.paidBy, amount: e.amount }];
 }
-function isPayer(e, id){ return expensePayers(e).some(p => p.id === id); }
 function paidByNames(e, withAmounts){
   const ps = expensePayers(e);
   if(ps.length === 1) return personName(ps[0].id);
@@ -1017,8 +1076,9 @@ function computeBalances(g){
   g.expenses.forEach(e => {
     const payers = expensePayers(e);
     if(payers.some(p => raw[p.id] === undefined)) return;
-    payers.forEach(p => { raw[p.id] += p.amount; });
     const shares = computeShares(e);
+    if(!Object.values(shares).some(v => v)) return;   // Altdaten ohne Teilnehmer: niemand schuldet etwas
+    payers.forEach(p => { raw[p.id] += p.amount; });
     Object.keys(shares).forEach(pid => { if(raw[pid] !== undefined) raw[pid] -= shares[pid]; });
   });
   return roundBalances(raw, g);
@@ -1350,10 +1410,12 @@ function openSettlementModal(g, e){
   };
 }
 
-function captureFormDraft(){
+function readForm(){
   const d = document.getElementById('f_desc');
-  if(!d) return;
-  formDraft = {
+  const values = Object.assign({}, formDraft && formDraft.values);   // Eingaben je Aufteilungsart behalten
+  if(formMode !== 'equal') values[formMode] = Object.fromEntries(Array.from(document.querySelectorAll('.p-value')).map(el => [el.dataset.id, el.value]));
+  return {
+    values,
     desc: d.value,
     amount: document.getElementById('f_amount').value,
     paidBy: document.getElementById('f_paidby').value,
@@ -1363,6 +1425,8 @@ function captureFormDraft(){
     payers: formPayMulti ? Object.fromEntries(Array.from(document.querySelectorAll('.pay-value')).map(el => [el.dataset.id, el.value])) : null
   };
 }
+function captureFormDraft(){ formDraft = readForm(); }
+function formSignature(){ return JSON.stringify([formMode, formPayMulti, readForm()]); }
 
 function openExpenseModal(g){
   const members = groupMembers(g);
@@ -1473,7 +1537,8 @@ function openExpenseModal(g){
     row.className = 'participant-row';
     const isChecked = formDraft ? formDraft.checked.includes(m.id) : (editingExpense ? (m.id in partMap) : true);
     const keepValue = editingExpense && formMode === editingExpense.mode && (m.id in partMap);
-    const prefillValue = keepValue ? (formMode === 'amount' ? fmt2(partMap[m.id]) : partMap[m.id]) : '';
+    const draftValues = formDraft && formDraft.values[formMode];
+    const prefillValue = draftValues ? esc(draftValues[m.id] || '') : keepValue ? (formMode === 'amount' ? fmt2(partMap[m.id]) : partMap[m.id]) : '';
     let inputHtml = '';
     if(formMode === 'percent') inputHtml = `<input type="text" inputmode="decimal" autocomplete="off" class="p-value" data-id="${m.id}" placeholder="%" value="${prefillValue}">`;
     else if(formMode === 'amount') inputHtml = `<input type="text" inputmode="decimal" autocomplete="off" class="p-value" data-id="${m.id}" placeholder="CHF" value="${prefillValue}">`;
@@ -1488,28 +1553,28 @@ function openExpenseModal(g){
 
   pBox.querySelectorAll('.p-check, .p-value').forEach(el => el.addEventListener('input', validateForm));
   document.getElementById('f_amount').addEventListener('input', validateForm);
-  const cleanNum = (el, allowMinus) => el.addEventListener('input', () => {
-    const cleaned = el.value.replace(allowMinus ? /[^0-9.,\-]/g : /[^0-9.,]/g, '');
-    if(cleaned !== el.value) el.value = cleaned;
+  const cleanNum = el => el.addEventListener('input', () => {
+    const cleaned = el.value.replace(/[^0-9.,]/g, '');
+    if(cleaned !== el.value){ el.value = cleaned; validateForm(); }
   });
   const amountEl = document.getElementById('f_amount');
-  cleanNum(amountEl, false);
+  cleanNum(amountEl);
   amountEl.addEventListener('blur', () => {
-    if(amountEl.value.trim() !== '') amountEl.value = fmt2(parseNum(amountEl.value));
+    if(amountEl.value.trim() !== '' && !isUnclearAmount(amountEl.value)) amountEl.value = fmt2(parseNum(amountEl.value));
     validateForm();
   });
   document.querySelectorAll('.pay-value').forEach(el => {
-    cleanNum(el, false);
+    cleanNum(el);
     el.addEventListener('input', validateForm);
     el.addEventListener('blur', () => {
-      if(el.value.trim() !== '') el.value = fmt2(parseNum(el.value));
+      if(el.value.trim() !== '' && !isUnclearAmount(el.value)) el.value = fmt2(parseNum(el.value));
       validateForm();
     });
   });
   pBox.querySelectorAll('.p-value').forEach(el => {
-    cleanNum(el, true);
+    cleanNum(el);
     el.addEventListener('blur', () => {
-      if(el.value.trim() === '') return;
+      if(el.value.trim() === '' || (formMode === 'amount' && isUnclearAmount(el.value))) return;
       el.value = formMode === 'amount' ? fmt2(parseNum(el.value)) : String(parseNum(el.value));
       validateForm();
     });
@@ -1527,6 +1592,8 @@ function openExpenseModal(g){
   }
 
   validateForm();
+  if(!formDraft) formStart = formSignature();
+  modalGuard = () => formSignature() === formStart || confirm('Eingaben verwerfen?');
   // Neue Ausgabe: Cursor direkt in die Beschreibung (nicht beim Wechsel des Aufteilungsmodus)
   if(!editingExpense && !formDraft) document.getElementById('f_desc').focus();
 }
@@ -1547,7 +1614,8 @@ function getFormParticipants(){
 function updateShares(){
   const amount = parseNum(document.getElementById('f_amount').value);
   const parts = getFormParticipants();
-  const shares = parts.length ? computeShares({ amount, mode: formMode, participants: parts }) : {};
+  const sum = parts.reduce((t, p) => t + p.value, 0);
+  const shares = computeShares({ amount, mode: formMode, participants: parts }, !isSplitComplete(formMode, sum, amount));
   document.querySelectorAll('.pshare').forEach(el => {
     const v = shares[el.dataset.id];
     el.textContent = (amount > 0 && v !== undefined && isFinite(v)) ? fmt(v).replace(/^CHF\s*/, '') : '–';
@@ -1572,22 +1640,30 @@ function validateForm(){
     saveBtn.disabled = !(ok && payOk);
   };
 
+  const unclear = unclearInput(['#f_amount'].concat(formMode === 'amount' ? ['.p-value'] : []));
+  if(unclear) return set(unclear, false);
   if(parts.length === 0) return set('Mindestens eine Person auswählen.', false);
   if(amount <= 0) return set('Betrag muss grösser als 0 sein.', false);
   if(formMode === 'equal') return set('', true);
+  if(parts.some(p => p.value < 0)) return set('Negative Werte sind nicht erlaubt.', false);
 
   const sum = parts.reduce((t, p) => t + p.value, 0);
   if(formMode === 'percent'){
     const diff = Math.round((100 - sum) * 100) / 100;
-    return Math.abs(diff) < 0.5 ? set('', true) : set(`Prozente ergeben ${Math.round(sum * 100) / 100}% — Differenz ${diff}%.`, false);
+    return isSplitComplete('percent', sum, amount) ? set('', true) : set(`Prozente ergeben ${Math.round(sum * 100) / 100}% — Differenz ${diff}%.`, false);
   }
   if(formMode === 'amount'){
     const diff = Math.round((amount - sum) * 100) / 100;
-    return Math.abs(diff) < 0.02 ? set('', true) : set(`Beträge ergeben ${fmt(sum)} — Differenz ${fmt(diff)}.`, false);
+    return isSplitComplete('amount', sum, amount) ? set('', true) : set(`Beträge ergeben ${fmt(sum)} — Differenz ${fmt(diff)}.`, false);
   }
   return sum > 0 ? set('', true) : set('Mindestens ein Anteil grösser als 0 nötig.', false);
 }
 
+/* Meldung zum ersten nicht eindeutigen CHF-Betrag, sonst '' */
+function unclearInput(selectors){
+  const el = Array.from(document.querySelectorAll(selectors.join(','))).find(x => isUnclearAmount(x.value));
+  return el ? `Betrag «${el.value}» ist nicht eindeutig. Bitte mit höchstens 2 Nachkommastellen eingeben.` : '';
+}
 /* Mehrere Zahler: Personen mit Betrag > 0 */
 function getFormPayers(){
   return Array.from(document.querySelectorAll('.pay-value'))
@@ -1599,8 +1675,9 @@ function validatePayers(amount){
   const el = document.getElementById('payerMsg');
   if(!formPayMulti || !el) return true;
   const payers = getFormPayers();
-  let text = '';
-  if(payers.length === 0) text = 'Mindestens einen bezahlten Betrag eingeben.';
+  let text = unclearInput(['.pay-value']);
+  if(text){ /* Meldung steht */ }
+  else if(payers.length === 0) text = 'Mindestens einen bezahlten Betrag eingeben.';
   else {
     const sum = payers.reduce((t, p) => t + p.amount, 0);
     const diff = Math.round((Math.round(amount * 100) / 100 - sum) * 100) / 100;
@@ -1676,7 +1753,7 @@ function renderMembers(g){
     members.forEach(m => {
       const chip = document.createElement('div');
       chip.className = 'chip';
-      chip.innerHTML = `<span>${m.name}</span>`;
+      chip.innerHTML = `<span>${esc(m.name)}</span>`;
       const removeBtn = document.createElement('button');
       removeBtn.textContent = '×';
       removeBtn.title = 'Aus dieser Gruppe entfernen';
